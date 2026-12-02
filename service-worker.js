@@ -1,4 +1,4 @@
-const CACHE_NAME = 'postest-v4';
+const CACHE_NAME = 'postest-v5';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -15,13 +15,18 @@ self.addEventListener('install', (e) => {
   self.skipWaiting();
 });
 
+// 새 버전이 깔리면 열려 있는 화면을 바로 새 버전으로 다시 열어 줌
+// (안 하면 예전 화면이 한 번 더 떠서 '업데이트했는데 그대로'처럼 보임). 첫 설치 때는 안 함.
 self.addEventListener('activate', (e) => {
-  e.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
-  );
-  self.clients.claim();
+  e.waitUntil((async () => {
+    const old = (await caches.keys()).filter((k) => k !== CACHE_NAME);
+    await Promise.all(old.map((k) => caches.delete(k)));
+    await self.clients.claim();
+    if (old.length) {
+      const wins = await self.clients.matchAll({ type: 'window' });
+      wins.forEach((c) => c.navigate(c.url).catch(() => {}));
+    }
+  })());
 });
 
 self.addEventListener('fetch', (e) => {
