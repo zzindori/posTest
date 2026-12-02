@@ -32,6 +32,16 @@
   #loadingOverlay .loading-title { font-size: 18px; font-weight: bold; color: #cc0000; }
   #loadingOverlay .loading-sub { font-size: 12px; color: #999; }
 
+  #toast {
+    position: fixed; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom));
+    transform: translate(-50%, 20px); opacity: 0; pointer-events: none;
+    width: max-content; max-width: calc(100% - 24px);
+    background: rgba(40,40,40,0.92); color: #fff; font-size: 13px; line-height: 1.4;
+    padding: 9px 14px; border-radius: 8px; text-align: center; z-index: 1000000;
+    transition: opacity .2s, transform .2s;
+  }
+  #toast.show { opacity: 1; transform: translate(-50%, 0); }
+
   .topbar {
     background: #f0f0f0; border-bottom: 2px solid #999;
     display: flex; align-items: center; justify-content: space-between;
@@ -247,6 +257,7 @@
 </head>
 <body>
 
+<div id="toast" role="status" aria-live="polite"></div>
 <div id="loadingOverlay">
   <div class="loading-title">🍞 BBangWay</div>
   <div class="loading-sub">데이터를 불러오는 중입니다</div>
@@ -360,17 +371,39 @@
   </div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
-const SUPABASE_URL     = 'https://xxkqyoduesuzvhuqxvnl.supabase.co';
-const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inh4a3F5b2R1ZXN1enZodXF4dm5sIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg5ODI2ODAsImV4cCI6MjA5NDU1ODY4MH0.0Y8kUkwPAtkRtcW7Uddi6tVgxa9uBojEjnW2t8U1tVA';
+// 데이터 서버: phone 서버(posapi). 예전 Supabase는 pingWay와 같이 써서 응답이 13~26초씩 튀어 2026-12-02 옮김.
+const API = 'https://phone.wowhit.org/pos-api';
+const CLIENT_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
-let supabaseClient = null;
-if (SUPABASE_URL !== 'YOUR_SUPABASE_URL') {
-  supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+// 시간 제한 있는 요청 — 서버가 늦어도 앱이 멈춰 있지 않게
+async function api(path, opts = {}, timeoutMs = 8000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(API + path, {
+      ...opts, signal: ctrl.signal, cache: 'no-store',
+      headers: opts.body ? { 'Content-Type': 'application/json' } : undefined
+    });
+    if (!res.ok) throw new Error('서버 응답 ' + res.status);
+    return await res.json();
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error('서버 응답 시간 초과');
+    throw e;
+  } finally { clearTimeout(t); }
 }
 
-let isOwnUpdate = false;
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg; el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+}
 
 // ============================================================
 // STATE
@@ -412,51 +445,76 @@ const TICKER_EMPTY = [
 // ============================================================
 // 데이터 로드
 // ============================================================
-async function loadData() {
-  if (supabaseClient) {
-    try {
-      const { data, error } = await supabaseClient
-        .from('pos_data').select('tab_pages, menu_data').eq('id', 1).maybeSingle();
-      if (!error && data) {
-        TAB_PAGES = data.tab_pages; MENUS = data.menu_data;
-        localStorage.setItem('POS_USER_TABS',  JSON.stringify(TAB_PAGES));
-        localStorage.setItem('POS_USER_MENUS', JSON.stringify(MENUS));
-        return;
-      }
-    } catch (e) { console.warn('Supabase 로드 실패, 로컬 캐시 사용:', e); }
-  }
+let lastUpdatedAt = null;
+
+function applyServerData(data) {
+  if (!data || !data.tab_pages || !data.menu_data) return false;
+  TAB_PAGES = data.tab_pages; MENUS = data.menu_data; lastUpdatedAt = data.updated_at;
+  localStorage.setItem('POS_USER_TABS',  JSON.stringify(TAB_PAGES));
+  localStorage.setItem('POS_USER_MENUS', JSON.stringify(MENUS));
+  return true;
+}
+
+function loadCache() {
   const cachedTabs  = localStorage.getItem('POS_USER_TABS');
   const cachedMenus = localStorage.getItem('POS_USER_MENUS');
-  if (cachedTabs && cachedMenus) {
-    try { TAB_PAGES = JSON.parse(cachedTabs); MENUS = JSON.parse(cachedMenus); return; } catch (e) {}
+  if (!cachedTabs || !cachedMenus) return false;
+  try { TAB_PAGES = JSON.parse(cachedTabs); MENUS = JSON.parse(cachedMenus); return true; } catch (e) { return false; }
+}
+
+// 폰에 저장해 둔 메뉴가 있으면 서버를 3초까지만 기다리고 먼저 띄움. 서버 답이 늦게 오면 그때 조용히 갱신.
+async function loadData() {
+  const fetching = api('/data', {}, 15000);
+  const hasCache = !!localStorage.getItem('POS_USER_MENUS');
+  const quick = new Promise(r => setTimeout(() => r('late'), hasCache ? 3000 : 15000));
+  try {
+    const first = await Promise.race([fetching, quick]);
+    if (first !== 'late' && applyServerData(first)) return;
+  } catch (e) { console.warn('서버 로드 실패, 폰에 저장된 메뉴 사용:', e); }
+  if (!loadCache()) throw new Error('메뉴를 불러오지 못했습니다');
+  fetching.then(d => { if (applyServerData(d)) { renderTabs(); renderMenus(false); } }).catch(() => {});
+}
+
+async function refreshFromServer() {
+  try {
+    const d = await api('/data');
+    if (d.updated_at && d.updated_at !== lastUpdatedAt && applyServerData(d)) { renderTabs(); renderMenus(false); }
+  } catch (e) {}
+}
+
+let saveSeq = 0;
+async function saveToServer() {
+  const seq = ++saveSeq;
+  try {
+    const r = await api('/data', {
+      method: 'PUT', body: JSON.stringify({ tab_pages: TAB_PAGES, menu_data: MENUS, client: CLIENT_ID })
+    }, 10000);
+    if (seq === saveSeq) lastUpdatedAt = r.updated_at;
+  } catch (e) {
+    console.error('서버 저장 실패:', e);
+    if (seq === saveSeq) showToast('서버 저장 실패 — 이 폰에만 저장됨. 다시 고치면 함께 올라가요');
   }
 }
 
-async function saveToSupabase() {
-  if (!supabaseClient) return;
-  try {
-    isOwnUpdate = true;
-    const { error } = await supabaseClient.from('pos_data')
-      .upsert({ id: 1, tab_pages: TAB_PAGES, menu_data: MENUS, updated_at: new Date().toISOString() });
-    if (error) console.error('Supabase 저장 오류:', error);
-    setTimeout(() => { isOwnUpdate = false; }, 1500);
-  } catch (e) { console.error('Supabase 저장 실패:', e); isOwnUpdate = false; }
-}
-
+// 실시간: 다른 폰이 메뉴를 고치면 서버가 알려 줌(SSE). 끊기면 브라우저가 알아서 다시 연결.
+let eventSource = null;
 function setupRealtime() {
-  if (!supabaseClient) return;
-  supabaseClient.channel('pos_data_changes')
-    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'pos_data' }, (payload) => {
-      if (isOwnUpdate) return;
-      TAB_PAGES = payload.new.tab_pages; MENUS = payload.new.menu_data;
-      localStorage.setItem('POS_USER_TABS',  JSON.stringify(TAB_PAGES));
-      localStorage.setItem('POS_USER_MENUS', JSON.stringify(MENUS));
-      renderTabs(); renderMenus(false);
-    }).subscribe();
+  if (!window.EventSource) return;
+  let opened = false;
+  eventSource = new EventSource(API + '/events');
+  eventSource.onopen = () => { if (opened) refreshFromServer(); opened = true; };  // 끊긴 사이 바뀐 것 반영
+  eventSource.onmessage = (ev) => {
+    try {
+      const m = JSON.parse(ev.data);
+      if (m.client !== CLIENT_ID && m.updated_at !== lastUpdatedAt) refreshFromServer();
+    } catch (e) {}
+  };
 }
+// 폰 화면을 껐다 켜면 연결이 끊겨 있을 수 있어 다시 확인
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshFromServer(); });
 
-function saveMenusToStorage() { localStorage.setItem('POS_USER_MENUS', JSON.stringify(MENUS)); saveToSupabase(); }
-function saveTabsToStorage()  { localStorage.setItem('POS_USER_TABS',  JSON.stringify(TAB_PAGES)); saveToSupabase(); }
+function saveMenusToStorage() { localStorage.setItem('POS_USER_MENUS', JSON.stringify(MENUS)); saveToServer(); }
+function saveTabsToStorage()  { localStorage.setItem('POS_USER_TABS',  JSON.stringify(TAB_PAGES)); saveToServer(); }
 function showLoading(show)    { document.getElementById('loadingOverlay').style.display = show ? 'flex' : 'none'; }
 
 // ============================================================
@@ -559,10 +617,8 @@ function saveTimerSetting() {
 }
 async function resetScores() {
   if (!confirm('순위를 모두 초기화하시겠습니까?\n이 작업은 되돌릴 수 없습니다.')) return;
-  if (!supabaseClient) { alert('Supabase 연결 안됨'); return; }
   try {
-    const { error } = await supabaseClient.from('pos_scores').delete().neq('id', 0);
-    if (error) throw new Error(error.message);
+    await api('/scores', { method: 'DELETE' });
     alert('순위가 초기화됐습니다');
     closeAdminModal();
     loadTicker();
@@ -577,14 +633,11 @@ async function loadTicker() {
   tickerIdx = 0; tickerAnimating = false;
 
   let items = [];
-  if (supabaseClient) {
-    try {
-      const { data } = await supabaseClient
-        .from('pos_scores').select('name, streak').order('streak', { ascending: false }).limit(3);
-      const medals = ['🥇', '🥈', '🥉'];
-      items = (data || []).map((s, i) => `${medals[i]} ${s.name}  ${s.streak}연속`);
-    } catch(e) {}
-  }
+  try {
+    const data = await api('/scores?limit=3');
+    const medals = ['🥇', '🥈', '🥉'];
+    items = (data || []).map((s, i) => `${medals[i]} ${s.name}  ${s.streak}연속`);
+  } catch(e) {}
 
   tickerData = items.length > 0 ? items : TICKER_EMPTY;
   tickerInitFirst();
@@ -903,11 +956,9 @@ async function showQuizResult() {
   document.getElementById('rankOutBox').style.display = 'none';
   document.getElementById('quizResultOverlay').style.display = 'flex';
 
-  if (maxStreak > 0 && supabaseClient) {
+  if (maxStreak > 0) {
     try {
-      const { data } = await supabaseClient
-        .from('pos_scores').select('streak').order('streak', { ascending: false }).limit(10);
-      const scores   = data || [];
+      const scores   = (await api('/scores?limit=10')) || [];
       const isInTop10 = scores.length < 10 || maxStreak > scores[scores.length - 1].streak;
       if (isInTop10) {
         const rank = scores.filter(s => s.streak > maxStreak).length + 1;
@@ -927,11 +978,9 @@ async function submitScore() {
   const name = document.getElementById('playerNameInput').value.trim();
   if (!name) { alert('이름 또는 별명을 입력해주세요'); return; }
   try {
-    const { error } = await supabaseClient
-      .from('pos_scores').insert({ name, streak: maxStreak, correct: quizCorrect, wrong: quizWrong });
-    if (error) throw new Error(error.message);
+    await api('/scores', { method: 'POST', body: JSON.stringify({ name, streak: maxStreak, correct: quizCorrect, wrong: quizWrong }) });
     document.getElementById('rankInBox').style.display = 'none';
-    document.getElementById('resultMsg').innerHTML = `<strong>${name}</strong>님의 기록이 등록됐습니다! 🎉`;
+    document.getElementById('resultMsg').innerHTML = `<strong>${escapeHtml(name)}</strong>님의 기록이 등록됐습니다! 🎉`;
     loadTicker();
   } catch(e) { alert('등록 실패: ' + e.message); }
 }
@@ -969,13 +1018,8 @@ async function showLeaderboard() {
   document.getElementById('lbOverlay').style.display = 'flex';
   const list = document.getElementById('lbList');
   list.innerHTML = '<div style="text-align:center;padding:20px;color:#999;font-size:13px">불러오는 중...</div>';
-  if (!supabaseClient) {
-    list.innerHTML = '<div style="text-align:center;padding:20px;color:#f44;font-size:13px">Supabase 연결 안됨</div>';
-    return;
-  }
   try {
-    const { data } = await supabaseClient
-      .from('pos_scores').select('name, streak, correct, wrong').order('streak', { ascending: false }).limit(10);
+    const data = await api('/scores?limit=10');
     if (!data || data.length === 0) {
       list.innerHTML = '<div style="text-align:center;padding:20px;color:#999;font-size:13px">아직 기록이 없습니다</div>';
       return;
@@ -985,7 +1029,7 @@ async function showLeaderboard() {
     list.innerHTML = data.map((s, i) => `
       <div class="lb-row${topClass[i] ? ' ' + topClass[i] : ''}">
         <span class="lb-rank">${medals[i] || (i + 1) + '위'}</span>
-        <span class="lb-name">${s.name}</span>
+        <span class="lb-name">${escapeHtml(s.name)}</span>
         <span class="lb-streak">${s.streak}연속</span>
         <span class="lb-detail">${s.correct}정/${s.wrong}오</span>
       </div>`).join('');

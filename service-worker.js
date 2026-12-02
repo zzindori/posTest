@@ -1,4 +1,4 @@
-const CACHE_NAME = 'postest-v3';
+const CACHE_NAME = 'postest-v4';
 const STATIC_ASSETS = [
   './',
   './index.html',
@@ -27,11 +27,8 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
 
-  // Supabase API 요청은 항상 네트워크 우선
-  if (url.hostname.includes('supabase.co') || url.hostname.includes('cdn.jsdelivr.net')) {
-    e.respondWith(fetch(e.request).catch(() => caches.match(e.request)));
-    return;
-  }
+  // 데이터 서버(phone 서버 /pos-api)·다른 사이트 요청은 서비스 워커가 손대지 않음(캐시 X, 실시간 SSE 그대로)
+  if (url.origin !== self.location.origin) return;
 
   // 정적 자산은 캐시 우선, 실패 시 네트워크
   e.respondWith(
